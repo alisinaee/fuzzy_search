@@ -66,6 +66,8 @@ Future<void> _build(BuildInput input, BuildOutputBuilder output, String cargo) a
       compiler: os == OS.android ? code.cCompiler?.compiler.toFilePath() : null,
     ),
   );
+  // The replacement does not exist in code_assets 1, which is still allowed.
+  // ignore_for_file: deprecated_member_use
   final environment = {
     if (os == OS.macOS) 'MACOSX_DEPLOYMENT_TARGET': '${code.macOS.targetVersion}',
     if (os == OS.iOS) 'IPHONEOS_DEPLOYMENT_TARGET': '${code.iOS.targetVersion}.0',
