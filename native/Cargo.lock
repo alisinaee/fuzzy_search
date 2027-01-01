@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "native_fuzzy_search"
+name = "fuzzy_search"
 version = "0.1.0"

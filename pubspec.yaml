@@ -1,9 +1,9 @@
-name: native_fuzzy_search
-description: Rust-backed Dart Native Assets fuzzy search with Unicode parity, bonuses, and automatic pure-Dart fallback for Web and unsupported targets.
+name: fuzzy_search
+description: Rust-backed Dart Native Assets fuzzy search with Unicode parity, bonuses, and automatic pure-Dart fallback for Web/WASM and unsupported targets.
 version: 0.1.0
-homepage: https://github.com/alisinaee/native_fuzzy_search
-repository: https://github.com/alisinaee/native_fuzzy_search
-issue_tracker: https://github.com/alisinaee/native_fuzzy_search/issues
+homepage: https://github.com/alisinaee/fuzzy_search
+repository: https://github.com/alisinaee/fuzzy_search
+issue_tracker: https://github.com/alisinaee/fuzzy_search/issues
 topics:
   - search
   - fuzzy

@@ -1,5 +1,5 @@
-import 'package:native_fuzzy_search/native_fuzzy_search.dart';
-import 'package:native_fuzzy_search/src/scorer_dart.dart';
+import 'package:fuzzy_search/fuzzy_search.dart';
+import 'package:fuzzy_search/src/scorer_dart.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -27,9 +27,9 @@ void main() {
       ('fb', 'fooBarBaz', true),
       ('fB', 'fooBarBaz', true),
       ('fB', 'foobarbaz', true),
-      ('nfs', 'native_fuzzy_search', false),
-      ('nfs', 'nativeFuzzySearch', false),
-      ('nfs', 'nativefuzzysearch', false),
+      ('fs', 'fuzzy_search', false),
+      ('fs', 'fuzzySearch', false),
+      ('fs', 'fuzzysearch', false),
       ('سد', 'سلام دنیا', false),
       ('سلام', 'سلام دنیا', false),
       ('جف', 'جستجوی فازی', false),

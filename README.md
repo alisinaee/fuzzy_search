@@ -1,4 +1,4 @@
-# native_fuzzy_search
+# fuzzy_search
 
 Rust-backed Dart Native Assets fuzzy search with exact Unicode parity and an automatic pure-Dart fallback for Web and unsupported targets.
 
@@ -14,7 +14,7 @@ Rust-backed Dart Native Assets fuzzy search with exact Unicode parity and an aut
 
 ```yaml
 dependencies:
-  native_fuzzy_search: ^0.1.0
+  fuzzy_search: ^0.1.0
 ```
 
 Requirements:
@@ -24,7 +24,7 @@ Requirements:
 ## Usage
 
 ```dart
-import 'package:native_fuzzy_search/native_fuzzy_search.dart';
+import 'package:fuzzy_search/fuzzy_search.dart';
 
 void main() {
   final index = FuzzyIndex<String>()

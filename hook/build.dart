@@ -3,7 +3,7 @@ import 'dart:io';
 import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 
-const _libName = 'native_fuzzy_search';
+const _libName = 'fuzzy_search';
 const _assetName = 'src/backend_ffi.dart';
 
 Future<void> main(List<String> args) async {

@@ -5,7 +5,7 @@ import 'package:ffi/ffi.dart';
 
 import 'scorer_dart.dart';
 
-const String _assetId = 'package:native_fuzzy_search/src/backend_ffi.dart';
+const String _assetId = 'package:fuzzy_search/src/backend_ffi.dart';
 
 @Native<Int32 Function(Pointer<Uint8>, Size, Pointer<Uint8>, Size, Int32)>(
   assetId: _assetId,
