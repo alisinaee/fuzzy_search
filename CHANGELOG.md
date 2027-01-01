@@ -1,7 +1,10 @@
+# Changelog
+
 ## 0.1.0
 
-- Initial release of `fuzzy_search`.
-- Zero-dependency Rust `cdylib` (`nfs_score`, `nfs_match_indices`) with exact UTF-8 Unicode scalar matching.
-- Dart Native Assets build hook (`hook/build.dart`) targeting Android, iOS, Linux, macOS, and Windows with clean Web/unsupported handling.
-- Pure-Dart exact-parity scorer (`scorer_dart.dart`) with automatic fallback via conditional exports.
-- Public API: `FuzzyConfig`, `FuzzyMatch<T>`, `FuzzyIndex<T>`, `fuzzyScore`, and `fuzzyMatchIndices`.
+First release.
+
+- `FuzzyIndex` searches a list of your own objects and returns ranked matches.
+- `fuzzyScore` and `fuzzyMatchIndices` for a single pair of strings.
+- `matchRanges` and `FuzzyMatch.ranges` give `String` offsets for highlighting.
+- Searches in Rust when a build hook can compile it, and in Dart otherwise, with the same results. A failed Rust build is a warning, never a build error.
