@@ -1,113 +1,73 @@
-//! Zero-dependency Unicode fuzzy search scorer exposed via a C ABI.
+//! Fuzzy scorer behind a small C ABI.
+//!
+//! All Unicode work (runes, case folding, word boundaries) happens in Dart, so this code only
+//! compares integers. That is why the Rust and Dart backends always give the same results.
+//!
+//! A prepared text of `n` code points is `3 * n` integers: the code points, the folded code points,
+//! and the word boundary bonus of each position. A prepared query of `m` code points is `2 * m`
+//! integers: the code points and the folded ones. `offsets[k]..offsets[k + 1]` is the place of text
+//! `k`, counted in code points.
 
 use std::slice;
-use std::str;
 
+const ABI_VERSION: i32 = 2;
 const NO_MATCH: i32 = -1;
 const NEG_INF: i32 = -1_000_000_000;
 const DP_CELL_LIMIT: usize = 16_384;
 
 const MATCH_BASE: i32 = 10;
 const PREFIX_BONUS: i32 = 20;
-const WORD_BOUNDARY_BONUS: i32 = 14;
-const CAMEL_CASE_BONUS: i32 = 12;
 const CONSECUTIVE_BONUS: i32 = 18;
 const EXACT_CASE_BONUS: i32 = 2;
 const EXACT_MATCH_BONUS: i32 = 10;
 const GAP_PENALTY: i32 = 1;
-const MAX_LEADING_PENALTY: i32 = 12;
+const MAX_LEADING_PENALTY: usize = 12;
 
-#[inline]
-fn fold_char(c: char, case_sensitive: bool) -> char {
-    if case_sensitive {
-        c
-    } else if c.is_ascii_uppercase() {
-        c.to_ascii_lowercase()
-    } else if c.is_ascii() {
-        c
-    } else {
-        c.to_lowercase().next().unwrap_or(c)
-    }
+struct Text<'a> {
+    chars: &'a [i32],
+    fold: &'a [i32],
+    bonus: &'a [i32],
 }
 
-#[inline]
-fn is_separator(c: char) -> bool {
-    matches!(
-        c,
-        '_' | '-'
-            | '/'
-            | '\\'
-            | '.'
-            | ' '
-            | '\t'
-            | '\n'
-            | '\r'
-            | ':'
-            | ';'
-            | ','
-            | '('
-            | ')'
-            | '['
-            | ']'
-            | '{'
-            | '}'
-    )
+struct Query<'a> {
+    chars: &'a [i32],
+    fold: &'a [i32],
 }
 
-#[inline]
-fn is_upper(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_uppercase()
-    } else {
-        c.to_lowercase().next().unwrap_or(c) != c
-    }
+/// Buffers that are reused from one text to the next.
+#[derive(Default)]
+struct Scratch {
+    dp: Vec<i32>,
+    prev: Vec<i32>,
 }
 
-#[inline]
-fn is_lower(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_lowercase()
-    } else {
-        c.to_uppercase().next().unwrap_or(c) != c
+impl<'a> Text<'a> {
+    fn new(data: &'a [i32]) -> Self {
+        let n = data.len() / 3;
+        Text { chars: &data[..n], fold: &data[n..2 * n], bonus: &data[2 * n..] }
     }
-}
 
-#[inline]
-fn boundary_bonus(prev: char, cur: char) -> i32 {
-    if is_separator(prev) && !is_separator(cur) {
-        WORD_BOUNDARY_BONUS
-    } else if is_lower(prev) && is_upper(cur) {
-        CAMEL_CASE_BONUS
-    } else {
-        0
-    }
-}
-
-#[inline]
-fn char_bonus(text: &[char], query: &[char], i: usize, j: usize) -> i32 {
-    let mut bonus = MATCH_BASE;
-    if text[i] == query[j] {
-        bonus += EXACT_CASE_BONUS;
-    }
-    if j == 0 {
-        if i == 0 {
-            bonus += PREFIX_BONUS;
-        } else {
-            let leading = (i as i32).min(MAX_LEADING_PENALTY);
-            bonus += boundary_bonus(text[i - 1], text[i]) - leading;
+    fn char_bonus(&self, query: &Query, i: usize, j: usize) -> i32 {
+        let mut bonus = MATCH_BASE;
+        if self.chars[i] == query.chars[j] {
+            bonus += EXACT_CASE_BONUS;
         }
-    } else if i > 0 {
-        bonus += boundary_bonus(text[i - 1], text[i]);
+        if j == 0 && i == 0 {
+            bonus + PREFIX_BONUS
+        } else if j == 0 {
+            bonus + self.bonus[i] - i.min(MAX_LEADING_PENALTY) as i32
+        } else {
+            bonus + self.bonus[i]
+        }
     }
-    bonus
 }
 
-fn is_subsequence(query_fold: &[char], text_fold: &[char]) -> bool {
+fn is_subsequence(query: &[i32], text: &[i32]) -> bool {
     let mut qi = 0;
-    for &tc in text_fold {
-        if tc == query_fold[qi] {
+    for &c in text {
+        if c == query[qi] {
             qi += 1;
-            if qi == query_fold.len() {
+            if qi == query.len() {
                 return true;
             }
         }
@@ -115,57 +75,39 @@ fn is_subsequence(query_fold: &[char], text_fold: &[char]) -> bool {
     false
 }
 
-/// Core fuzzy matcher operating on UTF-8 string slices.
-///
-/// Returns `(score, indices)` on match, or `None` if `query` is not a
-/// subsequence of `text`.
-pub fn fuzzy_match(query: &str, text: &str, case_sensitive: bool) -> Option<(i32, Vec<i32>)> {
-    if query.is_empty() {
-        return Some((0, Vec::new()));
+/// Returns the score, or `NO_MATCH`. Fills `indices` (length `m`) when it is given.
+fn fuzzy_match(
+    query: &Query,
+    text: &Text,
+    scratch: &mut Scratch,
+    indices: Option<&mut [i32]>,
+) -> i32 {
+    let m = query.fold.len();
+    let n = text.fold.len();
+    if m == 0 {
+        return 0;
     }
-
-    let query_chars: Vec<char> = query.chars().collect();
-    let text_chars: Vec<char> = text.chars().collect();
-    let m = query_chars.len();
-    let n = text_chars.len();
-
-    if m > n {
-        return None;
+    if m > n || !is_subsequence(query.fold, text.fold) {
+        return NO_MATCH;
     }
-
-    let query_fold: Vec<char> = query_chars
-        .iter()
-        .map(|&c| fold_char(c, case_sensitive))
-        .collect();
-    let text_fold: Vec<char> = text_chars
-        .iter()
-        .map(|&c| fold_char(c, case_sensitive))
-        .collect();
-
-    if !is_subsequence(&query_fold, &text_fold) {
-        return None;
-    }
-
     if m.saturating_mul(n) > DP_CELL_LIMIT {
-        return Some(greedy_match(
-            &query_chars,
-            &text_chars,
-            &query_fold,
-            &text_fold,
-        ));
+        return greedy_match(query, text, indices);
     }
 
-    let mut dp = vec![NEG_INF; m * n];
-    let mut prev = vec![-1i32; m * n];
+    let dp = &mut scratch.dp;
+    let prev = &mut scratch.prev;
+    dp.clear();
+    dp.resize(m * n, NEG_INF);
+    prev.clear();
+    prev.resize(m * n, -1);
 
-    // Base row: j = 0.
     for i in 0..n {
-        if text_fold[i] == query_fold[0] {
-            dp[i] = char_bonus(&text_chars, &query_chars, i, 0);
+        if text.fold[i] == query.fold[0] {
+            dp[i] = text.char_bonus(query, i, 0);
         }
     }
 
-    // DP rows: j = 1..m using O(1) aged prefix-max for gap transitions.
+    // Each row keeps a running best of the row above, so a gap costs O(1).
     for j in 1..m {
         let row = j * n;
         let prev_row = (j - 1) * n;
@@ -174,17 +116,10 @@ pub fn fuzzy_match(query: &str, text: &str, case_sensitive: bool) -> Option<(i32
 
         for i in j..n {
             if i >= 2 {
-                let aged = if running_best > NEG_INF {
-                    running_best - GAP_PENALTY
-                } else {
-                    NEG_INF
-                };
-                let fresh_score = dp[prev_row + (i - 2)];
-                let fresh = if fresh_score > NEG_INF {
-                    fresh_score - GAP_PENALTY
-                } else {
-                    NEG_INF
-                };
+                let aged =
+                    if running_best > NEG_INF { running_best - GAP_PENALTY } else { NEG_INF };
+                let score = dp[prev_row + i - 2];
+                let fresh = if score > NEG_INF { score - GAP_PENALTY } else { NEG_INF };
                 if fresh > NEG_INF && fresh >= aged {
                     running_best = fresh;
                     running_idx = (i - 2) as i32;
@@ -193,18 +128,13 @@ pub fn fuzzy_match(query: &str, text: &str, case_sensitive: bool) -> Option<(i32
                 }
             }
 
-            if text_fold[i] != query_fold[j] {
+            if text.fold[i] != query.fold[j] {
                 continue;
             }
 
-            let consec_prev = dp[prev_row + (i - 1)];
-            let consec = if consec_prev > NEG_INF {
-                consec_prev + CONSECUTIVE_BONUS
-            } else {
-                NEG_INF
-            };
-
-            let (best_prev, best_idx) = if consec > NEG_INF && consec >= running_best {
+            let before = dp[prev_row + i - 1];
+            let consec = if before > NEG_INF { before + CONSECUTIVE_BONUS } else { NEG_INF };
+            let (best, from) = if consec > NEG_INF && consec >= running_best {
                 (consec, (i - 1) as i32)
             } else if running_best > NEG_INF {
                 (running_best, running_idx)
@@ -212,8 +142,8 @@ pub fn fuzzy_match(query: &str, text: &str, case_sensitive: bool) -> Option<(i32
                 continue;
             };
 
-            dp[row + i] = best_prev + char_bonus(&text_chars, &query_chars, i, j);
-            prev[row + i] = best_idx;
+            dp[row + i] = best + text.char_bonus(query, i, j);
+            prev[row + i] = from;
         }
     }
 
@@ -221,252 +151,173 @@ pub fn fuzzy_match(query: &str, text: &str, case_sensitive: bool) -> Option<(i32
     let mut best_score = NEG_INF;
     let mut best_end = 0usize;
     for i in (m - 1)..n {
-        let s = dp[last_row + i];
-        if s > best_score {
-            best_score = s;
+        if dp[last_row + i] > best_score {
+            best_score = dp[last_row + i];
             best_end = i;
         }
     }
-
     if best_score <= NEG_INF {
-        return None;
+        return NO_MATCH;
     }
 
-    let mut indices = vec![0i32; m];
-    let mut cur = best_end as i32;
-    for j in (0..m).rev() {
-        indices[j] = cur;
-        cur = prev[j * n + (cur as usize)];
+    if let Some(out) = indices {
+        let mut cur = best_end as i32;
+        for j in (0..m).rev() {
+            out[j] = cur;
+            cur = prev[j * n + cur as usize];
+        }
     }
 
-    let exact_bonus = if m == n { EXACT_MATCH_BONUS } else { 0 };
-    let final_score = (best_score + exact_bonus).max(0);
-    Some((final_score, indices))
+    let exact = if m == n { EXACT_MATCH_BONUS } else { 0 };
+    (best_score + exact).max(0)
 }
 
-fn greedy_match(
-    query_chars: &[char],
-    text_chars: &[char],
-    query_fold: &[char],
-    text_fold: &[char],
-) -> (i32, Vec<i32>) {
-    let m = query_chars.len();
-    let n = text_chars.len();
-    let mut indices = Vec::with_capacity(m);
+/// Takes the first possible position of each query character. Used for very long texts.
+fn greedy_match(query: &Query, text: &Text, mut indices: Option<&mut [i32]>) -> i32 {
+    let m = query.fold.len();
+    let n = text.fold.len();
     let mut score = 0i32;
     let mut pos = 0usize;
-    let mut prev_match: Option<usize> = None;
+    let mut last: Option<usize> = None;
 
     for j in 0..m {
-        while pos < n && text_fold[pos] != query_fold[j] {
+        while pos < n && text.fold[pos] != query.fold[j] {
             pos += 1;
         }
-        if let Some(p) = prev_match {
-            if pos == p + 1 {
+        if let Some(l) = last {
+            if pos == l + 1 {
                 score += CONSECUTIVE_BONUS;
             } else {
-                score -= ((pos - p - 1) as i32) * GAP_PENALTY;
+                score -= (pos - l - 1) as i32 * GAP_PENALTY;
             }
         }
-        score += char_bonus(text_chars, query_chars, pos, j);
-        indices.push(pos as i32);
-        prev_match = Some(pos);
+        score += text.char_bonus(query, pos, j);
+        if let Some(out) = indices.as_deref_mut() {
+            out[j] = pos as i32;
+        }
+        last = Some(pos);
         pos += 1;
     }
 
     if m == n {
         score += EXACT_MATCH_BONUS;
     }
-    (score.max(0), indices)
+    score.max(0)
 }
 
-unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
+/// # Safety
+/// `ptr` must point to `len` readable integers, unless `len` is zero.
+unsafe fn ints<'a>(ptr: *const i32, len: usize) -> &'a [i32] {
     if len == 0 {
-        return Some("");
-    }
-    if ptr.is_null() {
-        return None;
-    }
-    let bytes = slice::from_raw_parts(ptr, len);
-    str::from_utf8(bytes).ok()
-}
-
-/// Computes the fuzzy match score between UTF-8 `query` and `text`.
-///
-/// Returns `-1` when `query` does not match `text` (or on invalid input),
-/// and a non-negative score otherwise.
-///
-/// # Safety
-///
-/// When `query_len > 0`, `query` must be valid for reads of `query_len` bytes.
-/// When `text_len > 0`, `text` must be valid for reads of `text_len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn nfs_score(
-    query: *const u8,
-    query_len: usize,
-    text: *const u8,
-    text_len: usize,
-    case_sensitive: i32,
-) -> i32 {
-    let Some(q) = bytes_to_str(query, query_len) else {
-        return NO_MATCH;
-    };
-    let Some(t) = bytes_to_str(text, text_len) else {
-        return NO_MATCH;
-    };
-    match fuzzy_match(q, t, case_sensitive != 0) {
-        Some((score, _)) => score,
-        None => NO_MATCH,
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
     }
 }
 
-/// Computes matched Unicode scalar indices between UTF-8 `query` and `text`.
-///
-/// Writes up to `out_cap` indices into `out_indices` when `out_indices` is
-/// non-null. Returns the total number of matched indices (equal to the scalar
-/// length of `query`), or `-1` on no match or invalid input.
+/// The version of this C ABI. Dart checks it before it uses the library.
+#[no_mangle]
+pub extern "C" fn nfs_abi() -> i32 {
+    ABI_VERSION
+}
+
+/// Writes the score of each of the `count` texts into `out_scores`.
 ///
 /// # Safety
-///
-/// When `query_len > 0`, `query` must be valid for reads of `query_len` bytes.
-/// When `text_len > 0`, `text` must be valid for reads of `text_len` bytes.
-/// When `out_cap > 0` and `out_indices` is non-null, `out_indices` must be
-/// valid for writes of `out_cap` `i32` elements.
+/// `data`, `offsets` (`count + 1` items) and `query` (`2 * m` items) must be prepared as described
+/// at the top of this file, and `out_scores` must have room for `count` integers.
 #[no_mangle]
-pub unsafe extern "C" fn nfs_match_indices(
-    query: *const u8,
-    query_len: usize,
-    text: *const u8,
-    text_len: usize,
-    case_sensitive: i32,
+pub unsafe extern "C" fn nfs_scores(
+    data: *const i32,
+    offsets: *const i32,
+    count: usize,
+    query: *const i32,
+    m: usize,
+    out_scores: *mut i32,
+) {
+    if count == 0 {
+        return;
+    }
+    let offsets = ints(offsets, count + 1);
+    let data = ints(data, 3 * offsets[count] as usize);
+    let (chars, fold) = ints(query, 2 * m).split_at(m);
+    let query = Query { chars, fold };
+    let out = slice::from_raw_parts_mut(out_scores, count);
+    let mut scratch = Scratch::default();
+    for (k, score) in out.iter_mut().enumerate() {
+        let text = Text::new(&data[3 * offsets[k] as usize..3 * offsets[k + 1] as usize]);
+        *score = fuzzy_match(&query, &text, &mut scratch, None);
+    }
+}
+
+/// Writes the `m` matched positions of each text named in `ids` into `out_indices`.
+///
+/// # Safety
+/// As for [`nfs_scores`]. Every id must be below `count` and name a text that matches the query,
+/// and `out_indices` must have room for `k * m` integers.
+#[no_mangle]
+pub unsafe extern "C" fn nfs_indices(
+    data: *const i32,
+    offsets: *const i32,
+    count: usize,
+    query: *const i32,
+    m: usize,
+    ids: *const i32,
+    k: usize,
     out_indices: *mut i32,
-    out_cap: usize,
-) -> i32 {
-    let Some(q) = bytes_to_str(query, query_len) else {
-        return NO_MATCH;
-    };
-    let Some(t) = bytes_to_str(text, text_len) else {
-        return NO_MATCH;
-    };
-    let Some((_, indices)) = fuzzy_match(q, t, case_sensitive != 0) else {
-        return NO_MATCH;
-    };
-    if !out_indices.is_null() && out_cap > 0 {
-        let count = indices.len().min(out_cap);
-        let out = slice::from_raw_parts_mut(out_indices, count);
-        out.copy_from_slice(&indices[..count]);
+) {
+    if count == 0 || m == 0 || k == 0 {
+        return;
     }
-    indices.len() as i32
+    let offsets = ints(offsets, count + 1);
+    let data = ints(data, 3 * offsets[count] as usize);
+    let (chars, fold) = ints(query, 2 * m).split_at(m);
+    let query = Query { chars, fold };
+    let out = slice::from_raw_parts_mut(out_indices, k * m);
+    let mut scratch = Scratch::default();
+    for (id, indices) in ints(ids, k).iter().zip(out.chunks_mut(m)) {
+        let id = *id as usize;
+        let text = Text::new(&data[3 * offsets[id] as usize..3 * offsets[id + 1] as usize]);
+        fuzzy_match(&query, &text, &mut scratch, Some(indices));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn empty_query_matches_with_zero() {
-        assert_eq!(fuzzy_match("", "hello", false), Some((0, vec![])));
-        assert_eq!(fuzzy_match("", "", false), Some((0, vec![])));
+    /// ASCII only, which needs no folding or boundaries for these checks.
+    fn run(query: &str, text: &str) -> (i32, Vec<i32>) {
+        let q: Vec<i32> = query.chars().chain(query.chars()).map(|c| c as i32).collect();
+        let mut t: Vec<i32> = text.chars().chain(text.chars()).map(|c| c as i32).collect();
+        let n = text.len();
+        t.resize(3 * n, 0);
+        let (chars, fold) = q.split_at(query.len());
+        let mut indices = vec![0; query.len()];
+        let score = fuzzy_match(
+            &Query { chars, fold },
+            &Text::new(&t),
+            &mut Scratch::default(),
+            Some(&mut indices),
+        );
+        (score, indices)
     }
 
     #[test]
-    fn non_matching_returns_none() {
-        assert_eq!(fuzzy_match("xyz", "hello", false), None);
-        assert_eq!(fuzzy_match("abcdef", "abc", false), None);
-        assert_eq!(fuzzy_match("F", "foo", true), None);
+    fn exact_match() {
+        assert_eq!(run("abc", "abc"), (10 + 2 + 20 + 2 * (12 + 18) + 10, vec![0, 1, 2]));
     }
 
     #[test]
-    fn prefix_exact_and_consecutive_ranking() {
-        let exact = fuzzy_match("abc", "abc", false).unwrap().0;
-        let prefix = fuzzy_match("abc", "abcdef", false).unwrap().0;
-        let boundary = fuzzy_match("abc", "a_b_c", false).unwrap().0;
-        let offset = fuzzy_match("abc", "xabc", false).unwrap().0;
-        let scattered = fuzzy_match("abc", "axbxc", false).unwrap().0;
-        assert!(exact > prefix);
-        assert!(prefix > boundary);
-        assert!(boundary > offset);
-        assert!(offset > scattered);
+    fn no_match_and_empty_query() {
+        assert_eq!(run("x", "abc").0, NO_MATCH);
+        assert_eq!(run("abcd", "abc").0, NO_MATCH);
+        assert_eq!(run("", "").0, 0);
     }
 
     #[test]
-    fn word_boundary_and_camel_case_indices() {
-        let (s_snake, idx_snake) = fuzzy_match("fb", "foo_bar", false).unwrap();
-        let (s_camel, idx_camel) = fuzzy_match("fb", "fooBar", false).unwrap();
-        let (s_plain, idx_plain) = fuzzy_match("fb", "foobar", false).unwrap();
-        assert_eq!(idx_snake, vec![0, 4]);
-        assert_eq!(idx_camel, vec![0, 3]);
-        assert_eq!(idx_plain, vec![0, 3]);
-        assert!(s_snake > s_camel);
-        assert!(s_camel > s_plain);
-    }
-
-    #[test]
-    fn dp_prefers_boundary_over_earlier_plain_match() {
-        let (_, idx) = fuzzy_match("fb", "af_foo_bar", false).unwrap();
-        assert_eq!(idx, vec![3, 7]);
-    }
-
-    #[test]
-    fn unicode_persian_and_accented() {
-        let (score, idx) = fuzzy_match("سد", "سلام دنیا", false).unwrap();
-        assert!(score > 0);
-        assert_eq!(idx, vec![0, 5]);
-
-        let (accent_score, accent_idx) = fuzzy_match("é", "Café", false).unwrap();
-        assert!(accent_score >= 0);
-        assert_eq!(accent_idx, vec![3]);
-
-        let (folded_score, folded_idx) = fuzzy_match("é", "CAFÉ", false).unwrap();
-        assert!(folded_score >= 0);
-        assert_eq!(folded_idx, vec![3]);
-        assert!(fuzzy_match("é", "CAFÉ", true).is_none());
-    }
-
-    #[test]
-    fn c_abi_round_trip() {
-        let q = "fb";
-        let t = "foo_bar";
-        let mut buf = [0i32; 4];
-        unsafe {
-            let s = nfs_score(q.as_ptr(), q.len(), t.as_ptr(), t.len(), 0);
-            let n = nfs_match_indices(
-                q.as_ptr(),
-                q.len(),
-                t.as_ptr(),
-                t.len(),
-                0,
-                buf.as_mut_ptr(),
-                buf.len(),
-            );
-            assert!(s > 0);
-            assert_eq!(n, 2);
-            assert_eq!(&buf[..2], &[0, 4]);
-            assert_eq!(nfs_score(std::ptr::null(), 0, t.as_ptr(), t.len(), 0), 0);
-            assert_eq!(nfs_score(q.as_ptr(), q.len(), std::ptr::null(), 1, 0), -1);
-            assert_eq!(
-                nfs_match_indices(q.as_ptr(), q.len(), t.as_ptr(), t.len(), 1, std::ptr::null_mut(), 0),
-                2
-            );
-        }
-    }
-
-    #[test]
-    fn large_input_greedy_fallback() {
-        let query = "ab".repeat(50);
-        let text = format!("{}{}", "z".repeat(100), "ab".repeat(50));
-        let (score, idx) = fuzzy_match(&query, &text, false).unwrap();
-        assert!(score > 0);
-        assert_eq!(idx.len(), 100);
-        assert_eq!(idx[0], 100);
-        assert_eq!(idx[99], 199);
-    }
-
-    #[test]
-    fn far_apart_match_clamps_to_zero() {
-        let text = format!("a{}b", "z".repeat(200));
-        let (score, idx) = fuzzy_match("ab", &text, false).unwrap();
-        assert_eq!(score, 0);
-        assert_eq!(idx, vec![0, 201]);
+    fn long_text_uses_the_greedy_path() {
+        let text = format!("a{}b", "z".repeat(10_000));
+        assert_eq!(run("ab", &text), (0, vec![0, 10_001]));
     }
 }

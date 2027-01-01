@@ -16,3 +16,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = "debuginfo"
+
+# Builds on its own even inside a Cargo workspace.
+[workspace]

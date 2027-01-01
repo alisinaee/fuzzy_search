@@ -1,5 +1,4 @@
 import 'package:fuzzy_search/fuzzy_search.dart';
-import 'package:fuzzy_search/src/scorer_dart.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -48,68 +47,22 @@ void main() {
 
     test('native Rust FFI backend is loaded and active', () {
       final nativeIndex = FuzzyIndex<String>();
-      final dartIndex = FuzzyIndex<String>(
-        config: const FuzzyConfig(preferNative: false),
-      );
+      final dartIndex = FuzzyIndex<String>(config: const FuzzyConfig(preferNative: false));
       expect(nativeIndex.activeBackend, 'rust_ffi');
       expect(dartIndex.activeBackend, 'dart');
     });
 
     test('scores and match indices match identically across all cases', () {
       for (final (query, text, caseSensitive) in cases) {
-        final rustScore = fuzzyScore(
-          query,
-          text,
-          caseSensitive: caseSensitive,
-          preferNative: true,
-        );
-        final dartScore = fuzzyScore(
-          query,
-          text,
-          caseSensitive: caseSensitive,
-          preferNative: false,
-        );
-        final directDartScore = dartFuzzyScore(
-          query,
-          text,
-          caseSensitive: caseSensitive,
-        );
+        List<(int, String)> search(bool preferNative) {
+          final index = FuzzyIndex<String>(
+            config: FuzzyConfig(caseSensitive: caseSensitive, preferNative: preferNative),
+          )..add(text);
+          return [for (final m in index.search(query)) (m.score, m.indices.join(','))];
+        }
 
-        expect(
-          rustScore,
-          equals(dartScore),
-          reason:
-              'Score mismatch for query="$query", text="$text", '
-              'caseSensitive=$caseSensitive',
-        );
-        expect(rustScore, equals(directDartScore));
-
-        final rustIndices = fuzzyMatchIndices(
-          query,
-          text,
-          caseSensitive: caseSensitive,
-          preferNative: true,
-        );
-        final dartIndices = fuzzyMatchIndices(
-          query,
-          text,
-          caseSensitive: caseSensitive,
-          preferNative: false,
-        );
-        final directDartIndices = dartFuzzyMatchIndices(
-          query,
-          text,
-          caseSensitive: caseSensitive,
-        );
-
-        expect(
-          rustIndices,
-          equals(dartIndices),
-          reason:
-              'Indices mismatch for query="$query", text="$text", '
-              'caseSensitive=$caseSensitive',
-        );
-        expect(rustIndices, equals(directDartIndices));
+        final reason = 'query="$query", text="$text", caseSensitive=$caseSensitive';
+        expect(search(true), search(false), reason: reason);
       }
     });
   });
@@ -132,14 +85,8 @@ void main() {
       expect(fuzzyMatchIndices('fb', 'foo_bar'), [0, 4]);
       expect(fuzzyMatchIndices('fb', 'fooBar'), [0, 3]);
       expect(fuzzyMatchIndices('fb', 'af_foo_bar'), [3, 7]);
-      expect(
-        fuzzyScore('fb', 'foo_bar'),
-        greaterThan(fuzzyScore('fb', 'fooBar')),
-      );
-      expect(
-        fuzzyScore('fb', 'fooBar'),
-        greaterThan(fuzzyScore('fb', 'foobar')),
-      );
+      expect(fuzzyScore('fb', 'foo_bar'), greaterThan(fuzzyScore('fb', 'fooBar')));
+      expect(fuzzyScore('fb', 'fooBar'), greaterThan(fuzzyScore('fb', 'foobar')));
     });
 
     test('uses Unicode scalar indices for emoji and Persian text', () {
@@ -187,12 +134,7 @@ void main() {
         ..addAll(['foobar', 'fooBar', 'foo_bar', 'fb', 'unrelated']);
 
       final all = index.search('fb');
-      expect(all.map((m) => m.item).toList(), [
-        'fb',
-        'foo_bar',
-        'fooBar',
-        'foobar',
-      ]);
+      expect(all.map((m) => m.item).toList(), ['fb', 'foo_bar', 'fooBar', 'foobar']);
 
       final limited = index.search('fb', limit: 2);
       expect(limited.map((m) => m.item).toList(), ['fb', 'foo_bar']);
@@ -204,9 +146,7 @@ void main() {
     });
 
     test('supports custom textOf extractor', () {
-      final index = FuzzyIndex<({int id, String label})>(
-        textOf: (item) => item.label,
-      );
+      final index = FuzzyIndex<({int id, String label})>(textOf: (item) => item.label);
       index.addAll([
         (id: 1, label: 'UserProfileCard'),
         (id: 2, label: 'user_profile_card'),
@@ -222,9 +162,8 @@ void main() {
     test('rust_ffi and dart index searches match identically', () {
       final items = ['foo_bar', 'fooBar', 'foobar', 'سلام دنیا', 'Café'];
       final rustIdx = FuzzyIndex<String>()..addAll(items);
-      final dartIdx = FuzzyIndex<String>(
-        config: const FuzzyConfig(preferNative: false),
-      )..addAll(items);
+      final dartIdx = FuzzyIndex<String>(config: const FuzzyConfig(preferNative: false))
+        ..addAll(items);
 
       for (final q in ['fb', 'سد', 'é', '']) {
         final r = rustIdx.search(q);

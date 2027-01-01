@@ -1,27 +1,21 @@
-import 'scorer_dart.dart';
+import 'dart:typed_data';
 
-/// Whether the Rust FFI native backend is available on this platform.
-bool get isNativeBackendAvailable => false;
+/// There is no Rust library without `dart:ffi`, for example on the web.
+const bool isNativeBackendAvailable = false;
 
-/// Name of the active backend given [preferNative].
-String activeBackendName({bool preferNative = true}) => 'dart';
+/// Never created, because [isNativeBackendAvailable] is false.
+final class NativeTexts {
+  /// Not supported here.
+  NativeTexts(List<Int32List> texts) {
+    throw UnsupportedError('No native backend on this platform');
+  }
 
-/// Computes a fuzzy match score via the pure-Dart backend.
-int backendScore(
-  String query,
-  String text, {
-  bool caseSensitive = false,
-  bool preferNative = true,
-}) {
-  return dartFuzzyScore(query, text, caseSensitive: caseSensitive);
-}
+  /// Not supported here.
+  Int32List scores(Int32List query) => throw UnsupportedError('No native backend');
 
-/// Computes matched Unicode scalar indices via the pure-Dart backend.
-List<int>? backendMatchIndices(
-  String query,
-  String text, {
-  bool caseSensitive = false,
-  bool preferNative = true,
-}) {
-  return dartFuzzyMatchIndices(query, text, caseSensitive: caseSensitive);
+  /// Not supported here.
+  Int32List indices(Int32List query, List<int> ids) => throw UnsupportedError('No native backend');
+
+  /// Does nothing.
+  void dispose() {}
 }

@@ -1,162 +1,140 @@
-import 'dart:convert';
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
-import 'scorer_dart.dart';
-
 const String _assetId = 'package:fuzzy_search/src/backend_ffi.dart';
+const int _abiVersion = 2;
 
-@Native<Int32 Function(Pointer<Uint8>, Size, Pointer<Uint8>, Size, Int32)>(
+@Native<Int32 Function()>(assetId: _assetId, symbol: 'nfs_abi')
+external int _nfsAbi();
+
+@Native<Void Function(Pointer<Int32>, Pointer<Int32>, Size, Pointer<Int32>, Size, Pointer<Int32>)>(
   assetId: _assetId,
-  symbol: 'nfs_score',
+  symbol: 'nfs_scores',
 )
-external int _nfsScore(
-  Pointer<Uint8> query,
-  int queryLen,
-  Pointer<Uint8> text,
-  int textLen,
-  int caseSensitive,
+external void _nfsScores(
+  Pointer<Int32> data,
+  Pointer<Int32> offsets,
+  int count,
+  Pointer<Int32> query,
+  int m,
+  Pointer<Int32> outScores,
 );
 
 @Native<
-  Int32 Function(
-    Pointer<Uint8>,
-    Size,
-    Pointer<Uint8>,
-    Size,
-    Int32,
+  Void Function(
+    Pointer<Int32>,
     Pointer<Int32>,
     Size,
+    Pointer<Int32>,
+    Size,
+    Pointer<Int32>,
+    Size,
+    Pointer<Int32>,
   )
->(assetId: _assetId, symbol: 'nfs_match_indices')
-external int _nfsMatchIndices(
-  Pointer<Uint8> query,
-  int queryLen,
-  Pointer<Uint8> text,
-  int textLen,
-  int caseSensitive,
+>(assetId: _assetId, symbol: 'nfs_indices')
+external void _nfsIndices(
+  Pointer<Int32> data,
+  Pointer<Int32> offsets,
+  int count,
+  Pointer<Int32> query,
+  int m,
+  Pointer<Int32> ids,
+  int k,
   Pointer<Int32> outIndices,
-  int outCap,
 );
 
-bool? _nativeAvailableCache;
+/// Whether the Rust library is there. Checked once per isolate, on first use.
+final bool isNativeBackendAvailable = _probe();
 
-/// Whether the Rust FFI native backend is loaded and callable.
-bool get isNativeBackendAvailable {
-  final cached = _nativeAvailableCache;
-  if (cached != null) {
-    return cached;
-  }
+bool _probe() {
   try {
-    final probe = _nfsScore(nullptr, 0, nullptr, 0, 0);
-    _nativeAvailableCache = probe == 0;
+    return _nfsAbi() == _abiVersion;
   } on Object {
-    _nativeAvailableCache = false;
-  }
-  return _nativeAvailableCache!;
-}
-
-/// Name of the active backend given [preferNative].
-String activeBackendName({bool preferNative = true}) {
-  if (preferNative && isNativeBackendAvailable) {
-    return 'rust_ffi';
-  }
-  return 'dart';
-}
-
-/// Computes a fuzzy match score via Rust FFI when available, falling back to
-/// pure Dart.
-int backendScore(
-  String query,
-  String text, {
-  bool caseSensitive = false,
-  bool preferNative = true,
-}) {
-  if (!preferNative || !isNativeBackendAvailable) {
-    return dartFuzzyScore(query, text, caseSensitive: caseSensitive);
-  }
-  if (query.isEmpty) {
-    return 0;
-  }
-  final queryBytes = utf8.encode(query);
-  final textBytes = utf8.encode(text);
-  final qPtr = queryBytes.isEmpty ? nullptr : malloc<Uint8>(queryBytes.length);
-  final tPtr = textBytes.isEmpty ? nullptr : malloc<Uint8>(textBytes.length);
-  try {
-    if (queryBytes.isNotEmpty) {
-      qPtr.asTypedList(queryBytes.length).setAll(0, queryBytes);
-    }
-    if (textBytes.isNotEmpty) {
-      tPtr.asTypedList(textBytes.length).setAll(0, textBytes);
-    }
-    return _nfsScore(
-      qPtr,
-      queryBytes.length,
-      tPtr,
-      textBytes.length,
-      caseSensitive ? 1 : 0,
-    );
-  } finally {
-    if (qPtr != nullptr) {
-      malloc.free(qPtr);
-    }
-    if (tPtr != nullptr) {
-      malloc.free(tPtr);
-    }
+    // No library was built for this platform.
+    return false;
   }
 }
 
-/// Computes matched Unicode scalar indices via Rust FFI when available,
-/// falling back to pure Dart.
-List<int>? backendMatchIndices(
-  String query,
-  String text, {
-  bool caseSensitive = false,
-  bool preferNative = true,
-}) {
-  if (!preferNative || !isNativeBackendAvailable) {
-    return dartFuzzyMatchIndices(query, text, caseSensitive: caseSensitive);
+final NativeFinalizer _finalizer = NativeFinalizer(malloc.nativeFree);
+
+/// A copy of prepared texts in native memory, searched with one call for all of them.
+///
+/// The memory is freed by [dispose], or by the garbage collector when this object is dropped.
+final class NativeTexts implements Finalizable {
+  /// Copies [texts], as made by `prepareText`.
+  factory NativeTexts(List<Int32List> texts) {
+    var total = 0;
+    for (final text in texts) {
+      total += text.length;
+    }
+    // One block: the offsets (count + 1 integers), then the data of all texts.
+    final length = texts.length + 1 + total;
+    final block = malloc<Int32>(length);
+    final offsets = block.asTypedList(texts.length + 1);
+    final data = (block + texts.length + 1).asTypedList(total);
+    var at = 0;
+    for (var i = 0; i < texts.length; i++) {
+      offsets[i] = at ~/ 3;
+      data.setAll(at, texts[i]);
+      at += texts[i].length;
+    }
+    offsets[texts.length] = at ~/ 3;
+    final result = NativeTexts._(block, texts.length);
+    _finalizer.attach(result, block.cast(), detach: result, externalSize: length * 4);
+    return result;
   }
-  if (query.isEmpty) {
-    return const <int>[];
+
+  NativeTexts._(this._block, this._count);
+
+  final Pointer<Int32> _block;
+  final int _count;
+  bool _disposed = false;
+
+  Pointer<Int32> get _data => _block + _count + 1;
+
+  /// The score of every text for a prepared [query], `-1` where it does not match.
+  Int32List scores(Int32List query) {
+    assert(!_disposed);
+    final m = query.length ~/ 2;
+    final scratch = malloc<Int32>(query.length + _count);
+    try {
+      scratch.asTypedList(query.length).setAll(0, query);
+      final out = scratch + query.length;
+      _nfsScores(_data, _block, _count, scratch, m, out);
+      return Int32List.fromList(out.asTypedList(_count));
+    } finally {
+      malloc.free(scratch);
+    }
   }
-  final queryBytes = utf8.encode(query);
-  final textBytes = utf8.encode(text);
-  final cap = query.runes.length;
-  final qPtr = queryBytes.isEmpty ? nullptr : malloc<Uint8>(queryBytes.length);
-  final tPtr = textBytes.isEmpty ? nullptr : malloc<Uint8>(textBytes.length);
-  final outPtr = cap == 0 ? nullptr : malloc<Int32>(cap);
-  try {
-    if (queryBytes.isNotEmpty) {
-      qPtr.asTypedList(queryBytes.length).setAll(0, queryBytes);
+
+  /// The matched positions of the texts named by [ids], which must all match [query]:
+  /// `m` integers for each id.
+  Int32List indices(Int32List query, List<int> ids) {
+    assert(!_disposed);
+    final m = query.length ~/ 2;
+    final out = ids.length * m;
+    final scratch = malloc<Int32>(query.length + ids.length + out);
+    try {
+      scratch.asTypedList(query.length).setAll(0, query);
+      final idPointer = scratch + query.length;
+      idPointer.asTypedList(ids.length).setAll(0, ids);
+      final outPointer = idPointer + ids.length;
+      _nfsIndices(_data, _block, _count, scratch, m, idPointer, ids.length, outPointer);
+      return Int32List.fromList(outPointer.asTypedList(out));
+    } finally {
+      malloc.free(scratch);
     }
-    if (textBytes.isNotEmpty) {
-      tPtr.asTypedList(textBytes.length).setAll(0, textBytes);
+  }
+
+  /// Frees the native memory now.
+  void dispose() {
+    if (_disposed) {
+      return;
     }
-    final count = _nfsMatchIndices(
-      qPtr,
-      queryBytes.length,
-      tPtr,
-      textBytes.length,
-      caseSensitive ? 1 : 0,
-      outPtr,
-      cap,
-    );
-    if (count < 0) {
-      return null;
-    }
-    final view = outPtr.asTypedList(count);
-    return List<int>.generate(count, (i) => view[i], growable: false);
-  } finally {
-    if (qPtr != nullptr) {
-      malloc.free(qPtr);
-    }
-    if (tPtr != nullptr) {
-      malloc.free(tPtr);
-    }
-    if (outPtr != nullptr) {
-      malloc.free(outPtr);
-    }
+    _disposed = true;
+    _finalizer.detach(this);
+    malloc.free(_block);
   }
 }
