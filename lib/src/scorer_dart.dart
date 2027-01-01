@@ -1,4 +1,10 @@
+/// The pure Dart scorer, and the preparation of texts and queries for both backends.
+///
+/// All Unicode work happens here, so that the Rust code only compares integers.
+library;
+
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 const int _noMatch = -1;
 const int _negInf = -1000000000;
@@ -14,27 +20,14 @@ const int _exactMatchBonus = 10;
 const int _gapPenalty = 1;
 const int _maxLeadingPenalty = 12;
 
-/// Pure-Dart fuzzy match result matching the Rust native implementation.
-final class DartFuzzyResult {
-  /// Creates a [DartFuzzyResult] with the computed [score] and [indices].
-  const DartFuzzyResult(this.score, this.indices);
+// Reused from one text to the next. Safe because scoring is synchronous and isolates do not
+// share it.
+final Int32List _dp = Int32List(_dpCellLimit);
+final Int32List _prev = Int32List(_dpCellLimit);
 
-  /// Non-negative fuzzy match score.
-  final int score;
-
-  /// Matched Unicode scalar (rune) indices within the target text.
-  final List<int> indices;
-}
-
-int _foldRune(int r, bool caseSensitive) {
-  if (caseSensitive) {
-    return r;
-  }
-  if (r >= 0x41 && r <= 0x5A) {
-    return r + 32;
-  }
+int _lower(int r) {
   if (r < 0x80) {
-    return r;
+    return r >= 0x41 && r <= 0x5A ? r + 32 : r;
   }
   final lower = String.fromCharCode(r).toLowerCase();
   return lower.isEmpty ? r : lower.runes.first;
@@ -61,13 +54,7 @@ bool _isSeparator(int r) {
       r == 0x7D; // '}'
 }
 
-bool _isUpper(int r) {
-  if (r < 0x80) {
-    return r >= 0x41 && r <= 0x5A;
-  }
-  final lower = String.fromCharCode(r).toLowerCase();
-  return (lower.isEmpty ? r : lower.runes.first) != r;
-}
+bool _isUpper(int r) => _lower(r) != r;
 
 bool _isLower(int r) {
   if (r < 0x80) {
@@ -87,83 +74,81 @@ int _boundaryBonus(int prev, int cur) {
   return 0;
 }
 
-int _charBonus(List<int> text, List<int> query, int i, int j) {
+/// [text] as `3 * n` integers for its `n` runes: the runes, the folded runes, and the word
+/// boundary bonus of each position.
+Int32List prepareText(String text, bool caseSensitive) {
+  final runes = text.runes.toList(growable: false);
+  final n = runes.length;
+  final data = Int32List(3 * n);
+  for (var i = 0; i < n; i++) {
+    final r = runes[i];
+    data[i] = r;
+    data[n + i] = caseSensitive ? r : _lower(r);
+    if (i > 0) {
+      data[2 * n + i] = _boundaryBonus(runes[i - 1], r);
+    }
+  }
+  return data;
+}
+
+/// [query] as `2 * m` integers for its `m` runes: the runes and the folded runes.
+Int32List prepareQuery(String query, bool caseSensitive) {
+  final runes = query.runes.toList(growable: false);
+  final m = runes.length;
+  final data = Int32List(2 * m);
+  for (var i = 0; i < m; i++) {
+    data[i] = runes[i];
+    data[m + i] = caseSensitive ? runes[i] : _lower(runes[i]);
+  }
+  return data;
+}
+
+int _charBonus(Int32List text, Int32List query, int n, int i, int j) {
   var bonus = _matchBase;
   if (text[i] == query[j]) {
     bonus += _exactCaseBonus;
   }
   if (j == 0) {
     if (i == 0) {
-      bonus += _prefixBonus;
-    } else {
-      final leading = math.min(i, _maxLeadingPenalty);
-      bonus += _boundaryBonus(text[i - 1], text[i]) - leading;
+      return bonus + _prefixBonus;
     }
-  } else if (i > 0) {
-    bonus += _boundaryBonus(text[i - 1], text[i]);
+    bonus -= math.min(i, _maxLeadingPenalty);
   }
-  return bonus;
+  return bonus + text[2 * n + i];
 }
 
-bool _isSubsequence(List<int> queryFold, List<int> textFold) {
-  var qi = 0;
-  for (var i = 0; i < textFold.length; i++) {
-    if (textFold[i] == queryFold[qi]) {
-      qi++;
-      if (qi == queryFold.length) {
-        return true;
-      }
-    }
+/// Returns the score of a prepared [query] against a prepared [text], or `-1` when it does not
+/// match. Fills [indices], of the query's rune length, when it is given.
+int scorePrepared(Int32List query, Int32List text, [Int32List? indices]) {
+  final m = query.length ~/ 2;
+  final n = text.length ~/ 3;
+  if (m == 0) {
+    return 0;
   }
-  return false;
-}
-
-/// Computes the exact score and matched rune indices using pure Dart.
-///
-/// Returns `null` if [query] is not a subsequence of [text].
-DartFuzzyResult? dartFuzzyMatch(
-  String query,
-  String text, {
-  bool caseSensitive = false,
-}) {
-  if (query.isEmpty) {
-    return const DartFuzzyResult(0, <int>[]);
-  }
-
-  final queryRunes = query.runes.toList(growable: false);
-  final textRunes = text.runes.toList(growable: false);
-  final m = queryRunes.length;
-  final n = textRunes.length;
-
   if (m > n) {
-    return null;
+    return _noMatch;
   }
 
-  final queryFold = List<int>.generate(
-    m,
-    (i) => _foldRune(queryRunes[i], caseSensitive),
-    growable: false,
-  );
-  final textFold = List<int>.generate(
-    n,
-    (i) => _foldRune(textRunes[i], caseSensitive),
-    growable: false,
-  );
-
-  if (!_isSubsequence(queryFold, textFold)) {
-    return null;
+  var qi = 0;
+  for (var i = n; i < 2 * n && qi < m; i++) {
+    if (text[i] == query[m + qi]) {
+      qi++;
+    }
+  }
+  if (qi < m) {
+    return _noMatch;
   }
 
   if (m * n > _dpCellLimit) {
-    return _greedyMatch(queryRunes, textRunes, queryFold, textFold);
+    return _greedyMatch(query, text, indices);
   }
 
-  final dp = List<int>.filled(m * n, _negInf);
-  final prev = List<int>.filled(m * n, -1);
+  final dp = _dp..fillRange(0, m * n, _negInf);
+  final prev = _prev..fillRange(0, m * n, -1);
 
   for (var i = 0; i < n; i++) {
-    if (textFold[i] == queryFold[0]) {
-      dp[i] = _charBonus(textRunes, queryRunes, i, 0);
+    if (text[n + i] == query[m]) {
+      dp[i] = _charBonus(text, query, n, i, 0);
     }
   }
 
@@ -175,11 +160,9 @@ DartFuzzyResult? dartFuzzyMatch(
 
     for (var i = j; i < n; i++) {
       if (i >= 2) {
-        final aged = runningBest > _negInf
-            ? runningBest - _gapPenalty
-            : _negInf;
-        final freshScore = dp[prevRow + (i - 2)];
-        final fresh = freshScore > _negInf ? freshScore - _gapPenalty : _negInf;
+        final aged = runningBest > _negInf ? runningBest - _gapPenalty : _negInf;
+        final score = dp[prevRow + (i - 2)];
+        final fresh = score > _negInf ? score - _gapPenalty : _negInf;
         if (fresh > _negInf && fresh >= aged) {
           runningBest = fresh;
           runningIdx = i - 2;
@@ -188,29 +171,27 @@ DartFuzzyResult? dartFuzzyMatch(
         }
       }
 
-      if (textFold[i] != queryFold[j]) {
+      if (text[n + i] != query[m + j]) {
         continue;
       }
 
-      final consecPrev = dp[prevRow + (i - 1)];
-      final consec = consecPrev > _negInf
-          ? consecPrev + _consecutiveBonus
-          : _negInf;
+      final before = dp[prevRow + (i - 1)];
+      final consec = before > _negInf ? before + _consecutiveBonus : _negInf;
 
-      final int bestPrev;
-      final int bestIdx;
+      final int best;
+      final int from;
       if (consec > _negInf && consec >= runningBest) {
-        bestPrev = consec;
-        bestIdx = i - 1;
+        best = consec;
+        from = i - 1;
       } else if (runningBest > _negInf) {
-        bestPrev = runningBest;
-        bestIdx = runningIdx;
+        best = runningBest;
+        from = runningIdx;
       } else {
         continue;
       }
 
-      dp[row + i] = bestPrev + _charBonus(textRunes, queryRunes, i, j);
-      prev[row + i] = bestIdx;
+      dp[row + i] = best + _charBonus(text, query, n, i, j);
+      prev[row + i] = from;
     }
   }
 
@@ -224,71 +205,60 @@ DartFuzzyResult? dartFuzzyMatch(
       bestEnd = i;
     }
   }
-
   if (bestScore <= _negInf) {
-    return null;
+    return _noMatch;
   }
 
-  final indices = List<int>.filled(m, 0);
-  var cur = bestEnd;
-  for (var j = m - 1; j >= 0; j--) {
-    indices[j] = cur;
-    cur = prev[j * n + cur];
+  if (indices != null) {
+    var cur = bestEnd;
+    for (var j = m - 1; j >= 0; j--) {
+      indices[j] = cur;
+      cur = prev[j * n + cur];
+    }
   }
 
-  final exactBonus = m == n ? _exactMatchBonus : 0;
-  final finalScore = math.max(0, bestScore + exactBonus);
-  return DartFuzzyResult(finalScore, indices);
+  return math.max(0, bestScore + (m == n ? _exactMatchBonus : 0));
 }
 
-DartFuzzyResult _greedyMatch(
-  List<int> queryRunes,
-  List<int> textRunes,
-  List<int> queryFold,
-  List<int> textFold,
-) {
-  final m = queryRunes.length;
-  final n = textRunes.length;
-  final indices = List<int>.filled(m, 0);
+int _greedyMatch(Int32List query, Int32List text, Int32List? indices) {
+  final m = query.length ~/ 2;
+  final n = text.length ~/ 3;
   var score = 0;
   var pos = 0;
-  int? prevMatch;
+  int? last;
 
   for (var j = 0; j < m; j++) {
-    while (pos < n && textFold[pos] != queryFold[j]) {
+    while (pos < n && text[n + pos] != query[m + j]) {
       pos++;
     }
-    if (prevMatch != null) {
-      if (pos == prevMatch + 1) {
+    if (last != null) {
+      if (pos == last + 1) {
         score += _consecutiveBonus;
       } else {
-        score -= (pos - prevMatch - 1) * _gapPenalty;
+        score -= (pos - last - 1) * _gapPenalty;
       }
     }
-    score += _charBonus(textRunes, queryRunes, pos, j);
-    indices[j] = pos;
-    prevMatch = pos;
+    score += _charBonus(text, query, n, pos, j);
+    indices?[j] = pos;
+    last = pos;
     pos++;
   }
 
   if (m == n) {
     score += _exactMatchBonus;
   }
-  return DartFuzzyResult(math.max(0, score), indices);
+  return math.max(0, score);
 }
 
-/// Computes the fuzzy match score using pure Dart, returning `-1` on no match.
+/// The fuzzy match score from pure Dart, or `-1` on no match.
 int dartFuzzyScore(String query, String text, {bool caseSensitive = false}) {
-  return dartFuzzyMatch(query, text, caseSensitive: caseSensitive)?.score ??
-      _noMatch;
+  return scorePrepared(prepareQuery(query, caseSensitive), prepareText(text, caseSensitive));
 }
 
-/// Computes matched Unicode scalar indices using pure Dart, returning `null`
-/// on no match.
-List<int>? dartFuzzyMatchIndices(
-  String query,
-  String text, {
-  bool caseSensitive = false,
-}) {
-  return dartFuzzyMatch(query, text, caseSensitive: caseSensitive)?.indices;
+/// The matched rune indices from pure Dart, or `null` on no match.
+List<int>? dartFuzzyMatchIndices(String query, String text, {bool caseSensitive = false}) {
+  final prepared = prepareQuery(query, caseSensitive);
+  final indices = Int32List(prepared.length ~/ 2);
+  final score = scorePrepared(prepared, prepareText(text, caseSensitive), indices);
+  return score < 0 ? null : indices;
 }

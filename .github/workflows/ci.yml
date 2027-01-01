@@ -4,27 +4,43 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  checks:
+    name: Analyze and test (${{ matrix.os }}, ${{ matrix.sdk }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        sdk: [stable, '3.10.0']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
         with:
-          sdk: '3.10.0'
+          sdk: ${{ matrix.sdk }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run Rust tests
-        run: cargo test --manifest-path native/Cargo.toml
-      - name: Install Dart dependencies
-        run: dart pub get
-      - name: Check formatting
-        run: dart format --output=none --set-exit-if-changed lib/ test/ example/ hook/
-      - name: Analyze
-        run: dart analyze --fatal-infos
-      - name: Run Dart tests
-        run: dart test
+      - run: cargo test --manifest-path native/Cargo.toml
+      - run: dart pub get
+      - run: dart format --output=none --set-exit-if-changed .
+        if: matrix.sdk == 'stable'
+      - run: dart analyze --fatal-infos
+        if: matrix.sdk == 'stable'
+      - run: dart test
+      - run: dart run example/example.dart
+      - name: Publish dry run
+        if: matrix.os == 'ubuntu-latest' && matrix.sdk == 'stable'
+        run: dart pub publish --dry-run
+      - name: pub.dev score
+        if: matrix.os == 'ubuntu-latest' && matrix.sdk == 'stable'
+        run: |
+          dart pub global activate pana
+          dart pub global run pana --no-warning --exit-code-threshold 0 .

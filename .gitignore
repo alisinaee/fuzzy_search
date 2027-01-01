@@ -1,9 +1,14 @@
 .dart_tool/
 .packages
 build/
-pubspec.lock
+coverage/
+/pubspec.lock
+/doc/api/
 native/target/
 *.dylib
 *.so
 *.dll
+*.iml
+.idea/
+.vscode/
 .DS_Store
